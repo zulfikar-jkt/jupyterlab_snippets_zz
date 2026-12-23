@@ -1,0 +1,1157 @@
+import { JupyterFrontEnd, JupyterFrontEndPlugin, ILayoutRestorer } from '@jupyterlab/application';
+import { INotebookTracker } from '@jupyterlab/notebook';
+import { saveIcon, refreshIcon } from '@jupyterlab/ui-components';
+import { Widget } from '@lumino/widgets';
+
+interface SnippetItem {
+  code: string;
+  category?: string;
+  pinned?: boolean;
+  usageCount?: number;
+  order?: number;
+  createdAt?: number;
+}
+
+const plugin: JupyterFrontEndPlugin<void> = {
+  id: 'jupyterlab_snippets_zz:plugin',
+  autoStart: true,
+  requires: [INotebookTracker],
+  optional: [ILayoutRestorer],
+  activate: (
+    app: JupyterFrontEnd,
+    tracker: INotebookTracker,
+    restorer: ILayoutRestorer | null
+  ) => {
+    const widget = new Widget();
+    widget.id = 'jupyterlab-snippets-zz-panel';
+    widget.title.caption = 'Code Snippets';
+    widget.title.label = 'Snippets';
+    widget.title.closable = true;
+
+    const SNIPPET_FILE = 'code_snippets.json';
+    const LEGACY_SNIPPET_FILE = 'query_snippets.json';
+    const SHARE_PREFIX = 'ZZSNIP::';
+
+    let snippetsCache: Record<string, SnippetItem> = {};
+    let editingOriginalName: string | null = null;
+    let selectedCategory = 'ALL';
+    let sortMode: 'custom' | 'az' | 'created' = 'custom';
+    let draggedSnippetName: string | null = null;
+    const collapsedFolders: Record<string, boolean> = {};
+    const lastParamMemory: Record<string, string> = {};
+
+    const encodeShareToken = (payloadObj: Record<string, SnippetItem>): string => {
+      const jsonStr = JSON.stringify(payloadObj);
+      const utf8Bytes = new TextEncoder().encode(jsonStr);
+      let binary = '';
+      for (let i = 0; i < utf8Bytes.length; i++) {
+        binary += String.fromCharCode(utf8Bytes[i]);
+      }
+      return SHARE_PREFIX + window.btoa(binary);
+    };
+
+    const decodeShareToken = (rawToken: string): Record<string, SnippetItem> | null => {
+      const trimmed = rawToken.trim();
+      if (!trimmed) {
+        return null;
+      }
+      try {
+        if (trimmed.startsWith(SHARE_PREFIX)) {
+          const b64 = trimmed.slice(SHARE_PREFIX.length);
+          const binary = window.atob(b64);
+          const bytes = new Uint8Array(binary.length);
+          for (let i = 0; i < binary.length; i++) {
+            bytes[i] = binary.charCodeAt(i);
+          }
+          const jsonStr = new TextDecoder().decode(bytes);
+          return normalizeData(JSON.parse(jsonStr));
+        }
+        return normalizeData(JSON.parse(trimmed));
+      } catch {
+        return null;
+      }
+    };
+
+    const normalizeData = (raw: any): Record<string, SnippetItem> => {
+      const normalized: Record<string, SnippetItem> = {};
+      if (!raw || typeof raw !== 'object') {
+        return normalized;
+      }
+      let idx = 0;
+      for (const [key, val] of Object.entries(raw)) {
+        if (typeof val === 'string') {
+          normalized[key] = {
+            code: val,
+            category: '',
+            pinned: false,
+            usageCount: 0,
+            order: idx,
+            createdAt: idx
+          };
+        } else if (val && typeof val === 'object' && typeof (val as any).code === 'string') {
+          const obj = val as any;
+          normalized[key] = {
+            code: obj.code,
+            category: typeof obj.category === 'string' ? obj.category : '',
+            pinned: Boolean(obj.pinned),
+            usageCount: typeof obj.usageCount === 'number' ? obj.usageCount : 0,
+            order: typeof obj.order === 'number' ? obj.order : idx,
+            createdAt: typeof obj.createdAt === 'number' ? obj.createdAt : idx
+          };
+        }
+        idx++;
+      }
+      return normalized;
+    };
+
+    const loadSnippetsFromServer = async (): Promise<Record<string, SnippetItem>> => {
+      try {
+        const model = await app.serviceManager.contents.get(SNIPPET_FILE, {
+          content: true
+        });
+        const parsed =
+          typeof model.content === 'string'
+            ? JSON.parse(model.content || '{}')
+            : model.content;
+        snippetsCache = normalizeData(parsed);
+      } catch {
+        try {
+          const oldModel = await app.serviceManager.contents.get(LEGACY_SNIPPET_FILE, {
+            content: true
+          });
+          const parsed =
+            typeof oldModel.content === 'string'
+              ? JSON.parse(oldModel.content || '{}')
+              : oldModel.content;
+          snippetsCache = normalizeData(parsed);
+        } catch {
+          snippetsCache = {};
+        }
+        await saveSnippetsToServer(snippetsCache);
+      }
+      return snippetsCache;
+    };
+
+    const saveSnippetsToServer = async (data: Record<string, SnippetItem>): Promise<void> => {
+      snippetsCache = data;
+      await app.serviceManager.contents.save(SNIPPET_FILE, {
+        type: 'file',
+        format: 'text',
+        content: JSON.stringify(data, null, 2)
+      });
+    };
+
+    const headerBtnStyle =
+      'cursor:pointer; height:22px; min-width:22px; padding:0 6px; font-size:11.5px; font-weight:600; border-radius:3px; border:1px solid var(--jp-border-color1); background:var(--jp-layout-color2); color:var(--jp-ui-font-color1); display:inline-flex; align-items:center; justify-content:center; box-sizing:border-box;';
+
+    widget.node.innerHTML = `
+      <div style="padding:8px 10px; font-family:var(--jp-ui-font-family); color:var(--jp-ui-font-color1); height:100%; overflow-y:auto; box-sizing:border-box; font-size:12px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+          <strong style="font-size:13px;">Code Snippets</strong>
+          <div style="display:flex; align-items:center; gap:4px;">
+            <button id="snip-add-btn" title="Add Snippet" style="${headerBtnStyle}">+</button>
+            <button id="snip-import-btn" title="Import Share Code" style="${headerBtnStyle}">In</button>
+            <button id="snip-sync" title="Refresh dari server" style="${headerBtnStyle}"></button>
+            <button id="snip-info" title="Info & Daftar Fitur" style="${headerBtnStyle}">i</button>
+          </div>
+        </div>
+
+        <div style="display:flex; gap:3px; margin-bottom:6px;">
+          <input id="snip-search" placeholder="Cari..." style="flex:1; min-width:0; padding:3px 6px; font-size:11.5px; box-sizing:border-box; background:var(--jp-input-active-background); color:var(--jp-ui-font-color1); border:1px solid var(--jp-border-color1); border-radius:3px;" />
+          <select id="snip-filter-cat" title="Filter Folder" style="max-width:75px; padding:2px 3px; font-size:11px; background:var(--jp-input-active-background); color:var(--jp-ui-font-color1); border:1px solid var(--jp-border-color1); border-radius:3px;">
+            <option value="ALL">All</option>
+          </select>
+          <select id="snip-sort" title="Sort" style="max-width:68px; padding:2px 3px; font-size:11px; background:var(--jp-input-active-background); color:var(--jp-ui-font-color1); border:1px solid var(--jp-border-color1); border-radius:3px;">
+            <option value="custom">Sort</option>
+            <option value="az">A-Z</option>
+            <option value="created">Terbaru</option>
+          </select>
+        </div>
+
+        <div id="snip-list" style="margin-bottom:8px;"></div>
+
+        <!-- Popup Modal Form Add / Edit Snippet -->
+        <div id="snip-form-modal" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,0.45); z-index:9999; align-items:center; justify-content:center; padding:16px;">
+          <div style="background:var(--jp-layout-color1); color:var(--jp-ui-font-color1); border:1px solid var(--jp-border-color1); border-radius:6px; max-width:440px; width:100%; padding:14px; box-shadow:0 4px 16px rgba(0,0,0,0.35); font-size:12px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; border-bottom:1px solid var(--jp-border-color1); padding-bottom:6px;">
+              <strong id="snip-form-title" style="font-size:13px;">Tambah Code Snippet</strong>
+              <button id="snip-form-close" style="cursor:pointer; border:none; background:transparent; color:var(--jp-ui-font-color1); font-weight:bold; font-size:13px;">✕</button>
+            </div>
+            <div style="display:flex; gap:6px; margin-bottom:6px;">
+              <input id="snip-name" placeholder="Nama snippet (tanpa spasi disarankan utk @snip)" style="flex:2; min-width:0; padding:5px 7px; font-size:12px; box-sizing:border-box; background:var(--jp-input-active-background); color:var(--jp-ui-font-color1); border:1px solid var(--jp-border-color1); border-radius:3px;" />
+              <input id="snip-cat" list="snip-cat-options" placeholder="Tag / Folder" style="flex:1; min-width:0; padding:5px 7px; font-size:11.5px; box-sizing:border-box; background:var(--jp-input-active-background); color:var(--jp-ui-font-color1); border:1px solid var(--jp-border-color1); border-radius:3px;" />
+              <datalist id="snip-cat-options"></datalist>
+            </div>
+            <textarea id="snip-code" rows="8" placeholder="Tulis potongan kode / query... (bisa pakai {{param}})" style="width:100%; margin-bottom:8px; padding:6px 8px; font-size:11.5px; box-sizing:border-box; font-family:var(--jp-code-font-family); background:var(--jp-input-active-background); color:var(--jp-ui-font-color1); border:1px solid var(--jp-border-color1); border-radius:3px;"></textarea>
+            <div style="display:flex; justify-content:flex-end; gap:6px;">
+              <button id="snip-cancel" style="padding:5px 12px; font-size:12px; cursor:pointer; background:var(--jp-layout-color3); color:var(--jp-ui-font-color1); border:1px solid var(--jp-border-color1); border-radius:3px;">Batal</button>
+              <button id="snip-save" style="padding:5px 14px; font-size:12px; cursor:pointer; background:var(--jp-brand-color1); color:white; border:none; border-radius:3px;">Simpan</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Popup Modal Import Share Link -->
+        <div id="snip-import-modal" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,0.45); z-index:9999; align-items:center; justify-content:center; padding:16px;">
+          <div style="background:var(--jp-layout-color1); color:var(--jp-ui-font-color1); border:1px solid var(--jp-border-color1); border-radius:6px; max-width:420px; width:100%; padding:14px; box-shadow:0 4px 16px rgba(0,0,0,0.35); font-size:12px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; border-bottom:1px solid var(--jp-border-color1); padding-bottom:6px;">
+              <strong style="font-size:13px;">Import Shared Snippet</strong>
+              <button id="snip-import-close" style="cursor:pointer; border:none; background:transparent; color:var(--jp-ui-font-color1); font-weight:bold; font-size:13px;">✕</button>
+            </div>
+            <p style="margin:0 0 6px 0; font-size:11px; opacity:0.85;">Tempelkan kode share satu baris (<code>ZZSNIP::...</code>) dari rekan Anda:</p>
+            <textarea id="snip-import-input" rows="4" placeholder="ZZSNIP::eyJ..." style="width:100%; margin-bottom:8px; padding:6px 8px; font-size:11px; box-sizing:border-box; font-family:var(--jp-code-font-family); background:var(--jp-input-active-background); color:var(--jp-ui-font-color1); border:1px solid var(--jp-border-color1); border-radius:3px;"></textarea>
+            <div style="display:flex; justify-content:flex-end; gap:6px;">
+              <button id="snip-import-cancel" style="padding:5px 12px; font-size:12px; cursor:pointer; background:var(--jp-layout-color3); color:var(--jp-ui-font-color1); border:1px solid var(--jp-border-color1); border-radius:3px;">Batal</button>
+              <button id="snip-import-submit" style="padding:5px 14px; font-size:12px; cursor:pointer; background:var(--jp-brand-color1); color:white; border:none; border-radius:3px;">Import</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Popup Modal Info & Daftar Fitur -->
+        <div id="snip-info-modal" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,0.45); z-index:9999; align-items:center; justify-content:center; padding:16px;">
+          <div style="background:var(--jp-layout-color1); color:var(--jp-ui-font-color1); border:1px solid var(--jp-border-color1); border-radius:6px; max-width:360px; width:100%; padding:14px; box-shadow:0 4px 16px rgba(0,0,0,0.35); font-size:12px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; border-bottom:1px solid var(--jp-border-color1); padding-bottom:6px;">
+              <strong style="font-size:13px;">Code Snippets - Fitur</strong>
+              <button id="snip-info-close" style="cursor:pointer; border:none; background:transparent; color:var(--jp-ui-font-color1); font-weight:bold; font-size:13px;">✕</button>
+            </div>
+            <ul style="margin:0 0 10px 0; padding-left:16px; line-height:1.5; font-size:11.5px;">
+              <li><strong>Klik Kanan Editor:</strong> Blok teks di cell lalu pilih <em>Save Selection as Snippet</em>.</li>
+              <li><strong>Autocomplete (<code>@snip</code>):</strong> Ketik <code>@snip</code> di dalam cell untuk memunculkan daftar snippet (navigasi panah & tekan <strong>Enter</strong>).</li>
+              <li><strong>Klik Nama / Hover:</strong> Klik nama snippet untuk insert di kursor; arahkan mouse untuk preview tooltip & tombol aksi.</li>
+              <li><strong>Drag & Drop Tree:</strong> Seret snippet untuk mengubah urutan atau memindahkannya masuk/keluar folder tag.</li>
+              <li><strong>Dynamic Parameter & Memory:</strong> Gunakan <code>{{param}}</code> pada kode; sistem otomatis mengingat nilai terakhir yang Anda masukkan.</li>
+              <li><strong>Share & Import (<code>Sh</code> / <code>In</code>):</strong> Bagikan satu snippet atau satu folder tag dalam kode ringkas satu baris.</li>
+              <li><strong>Pin (★), Sort & Konfirmasi Hapus:</strong> Urutkan custom/A-Z/terbaru, pin favorit, dan konfirmasi sebelum hapus.</li>
+              <li><strong>Server Sync:</strong> Tersimpan otomatis di <code>code_snippets.json</code> di server tanpa bergantung pada browser.</li>
+            </ul>
+            <div style="text-align:right; font-size:10px; font-style:italic; opacity:0.65; border-top:1px solid var(--jp-border-color1); padding-top:6px;">
+              zulfik@2026
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const addBtn = widget.node.querySelector('#snip-add-btn') as HTMLButtonElement;
+    const importBtn = widget.node.querySelector('#snip-import-btn') as HTMLButtonElement;
+    const syncBtn = widget.node.querySelector('#snip-sync') as HTMLButtonElement;
+    const infoBtn = widget.node.querySelector('#snip-info') as HTMLButtonElement;
+
+    refreshIcon.element({
+      container: syncBtn,
+      elementPosition: 'center',
+      height: '13px',
+      width: '13px'
+    });
+
+    const formModal = widget.node.querySelector('#snip-form-modal') as HTMLElement;
+    const formCloseBtn = widget.node.querySelector('#snip-form-close') as HTMLButtonElement;
+    const formTitle = widget.node.querySelector('#snip-form-title') as HTMLElement;
+    const nameInput = widget.node.querySelector('#snip-name') as HTMLInputElement;
+    const catInput = widget.node.querySelector('#snip-cat') as HTMLInputElement;
+    const catDatalist = widget.node.querySelector('#snip-cat-options') as HTMLDataListElement;
+    const codeInput = widget.node.querySelector('#snip-code') as HTMLTextAreaElement;
+    const saveBtn = widget.node.querySelector('#snip-save') as HTMLButtonElement;
+    const cancelBtn = widget.node.querySelector('#snip-cancel') as HTMLButtonElement;
+
+    const importModal = widget.node.querySelector('#snip-import-modal') as HTMLElement;
+    const importCloseBtn = widget.node.querySelector('#snip-import-close') as HTMLButtonElement;
+    const importCancelBtn = widget.node.querySelector('#snip-import-cancel') as HTMLButtonElement;
+    const importSubmitBtn = widget.node.querySelector('#snip-import-submit') as HTMLButtonElement;
+    const importInput = widget.node.querySelector('#snip-import-input') as HTMLTextAreaElement;
+
+    const infoModal = widget.node.querySelector('#snip-info-modal') as HTMLElement;
+    const infoCloseBtn = widget.node.querySelector('#snip-info-close') as HTMLButtonElement;
+    const searchInput = widget.node.querySelector('#snip-search') as HTMLInputElement;
+    const filterCatSelect = widget.node.querySelector('#snip-filter-cat') as HTMLSelectElement;
+    const sortSelect = widget.node.querySelector('#snip-sort') as HTMLSelectElement;
+
+    const openFormModal = (mode: 'add' | 'edit', name = '', itemData?: SnippetItem) => {
+      if (mode === 'add') {
+        editingOriginalName = null;
+        formTitle.textContent = 'Tambah Code Snippet';
+        saveBtn.textContent = 'Simpan';
+        nameInput.value = '';
+        catInput.value = selectedCategory !== 'ALL' ? selectedCategory : '';
+        codeInput.value = '';
+      } else {
+        editingOriginalName = name;
+        formTitle.textContent = `Edit Snippet: ${name}`;
+        saveBtn.textContent = 'Update';
+        nameInput.value = name;
+        catInput.value = itemData?.category || '';
+        codeInput.value = itemData?.code || '';
+      }
+      formModal.style.display = 'flex';
+      setTimeout(() => nameInput.focus(), 30);
+    };
+
+    const closeFormModal = () => {
+      formModal.style.display = 'none';
+      editingOriginalName = null;
+    };
+
+    addBtn.addEventListener('click', () => openFormModal('add'));
+    formCloseBtn.addEventListener('click', closeFormModal);
+    cancelBtn.addEventListener('click', closeFormModal);
+    formModal.addEventListener('click', (e) => {
+      if (e.target === formModal) {
+        closeFormModal();
+      }
+    });
+
+    const openImportModal = () => {
+      importInput.value = '';
+      importModal.style.display = 'flex';
+      setTimeout(() => importInput.focus(), 30);
+    };
+    const closeImportModal = () => {
+      importModal.style.display = 'none';
+    };
+
+    importBtn.addEventListener('click', openImportModal);
+    importCloseBtn.addEventListener('click', closeImportModal);
+    importCancelBtn.addEventListener('click', closeImportModal);
+    importModal.addEventListener('click', (e) => {
+      if (e.target === importModal) {
+        closeImportModal();
+      }
+    });
+
+    importSubmitBtn.addEventListener('click', async () => {
+      const decoded = decodeShareToken(importInput.value);
+      if (!decoded || Object.keys(decoded).length === 0) {
+        window.alert('Format share code tidak valid. Pastikan diawali ZZSNIP:: atau JSON valid.');
+        return;
+      }
+      importSubmitBtn.disabled = true;
+      try {
+        await loadSnippetsFromServer();
+        const updated = { ...snippetsCache };
+        let maxOrder = Object.values(updated).reduce(
+          (acc, item) => Math.max(acc, item.order ?? 0),
+          -1
+        );
+        let importedCount = 0;
+
+        for (const [rawName, item] of Object.entries(decoded)) {
+          let targetName = rawName;
+          if (updated[targetName]) {
+            const overwrite = window.confirm(
+              `Snippet "${targetName}" sudah ada. Timpa dengan yang di-import? (Cancel untuk simpan sebagai nama baru)`
+            );
+            if (!overwrite) {
+              let suffix = 2;
+              while (updated[`${rawName}_${suffix}`]) {
+                suffix++;
+              }
+              targetName = `${rawName}_${suffix}`;
+            }
+          }
+          maxOrder++;
+          updated[targetName] = {
+            code: item.code,
+            category: item.category || '',
+            pinned: Boolean(item.pinned),
+            usageCount: 0,
+            order: maxOrder,
+            createdAt: Date.now() + importedCount
+          };
+          importedCount++;
+        }
+
+        await saveSnippetsToServer(updated);
+        closeImportModal();
+        renderList(searchInput.value.toLowerCase());
+        window.alert(`Berhasil meng-import ${importedCount} snippet.`);
+      } finally {
+        importSubmitBtn.disabled = false;
+      }
+    });
+
+    infoBtn.addEventListener('click', () => {
+      infoModal.style.display = 'flex';
+    });
+    infoCloseBtn.addEventListener('click', () => {
+      infoModal.style.display = 'none';
+    });
+    infoModal.addEventListener('click', (e) => {
+      if (e.target === infoModal) {
+        infoModal.style.display = 'none';
+      }
+    });
+
+    const copyTextSafe = async (text: string): Promise<boolean> => {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        window.prompt('Salin teks share berikut (Ctrl+C):', text);
+        return false;
+      }
+    };
+
+    const resolvePlaceholders = (rawCode: string): string | null => {
+      const tokens = rawCode.split('{{');
+      if (tokens.length <= 1) {
+        return rawCode;
+      }
+
+      const uniqueVars: string[] = [];
+      for (let i = 1; i < tokens.length; i++) {
+        const endIdx = tokens[i].indexOf('}}');
+        if (endIdx > 0) {
+          const varName = tokens[i].slice(0, endIdx).trim();
+          if (varName && !uniqueVars.includes(varName)) {
+            uniqueVars.push(varName);
+          }
+        }
+      }
+
+      if (uniqueVars.length === 0) {
+        return rawCode;
+      }
+
+      let resolved = rawCode;
+      for (const varName of uniqueVars) {
+        const rememberedVal = lastParamMemory[varName] ?? '';
+        const userVal = window.prompt(`Masukkan nilai untuk {{${varName}}}:`, rememberedVal);
+        if (userVal === null) {
+          return null;
+        }
+        lastParamMemory[varName] = userVal;
+        resolved = resolved.split(`{{${varName}}}`).join(userVal);
+        resolved = resolved.split(`{{ ${varName} }}`).join(userVal);
+      }
+      return resolved;
+    };
+
+    const insertSnippetToActiveCell = async (
+      name: string,
+      replaceRange?: { startOffset: number; endOffset: number }
+    ) => {
+      const item = snippetsCache[name];
+      if (!item) {
+        return;
+      }
+      const panel = tracker.currentWidget;
+      const activeCell = panel?.content.activeCell;
+      if (!activeCell || !activeCell.editor) {
+        return;
+      }
+
+      const finalCode = resolvePlaceholders(item.code);
+      if (finalCode === null) {
+        return;
+      }
+
+      const editor = activeCell.editor;
+      let startOffset: number;
+      let endOffset: number;
+
+      if (replaceRange) {
+        startOffset = replaceRange.startOffset;
+        endOffset = replaceRange.endOffset;
+      } else {
+        const selection = editor.getSelection();
+        startOffset = editor.getOffsetAt(selection.start);
+        endOffset = editor.getOffsetAt(selection.end);
+      }
+
+      activeCell.model.sharedModel.updateSource(startOffset, endOffset, finalCode);
+
+      const newPos = editor.getPositionAt(startOffset + finalCode.length);
+      if (newPos) {
+        editor.setSelection({ start: newPos, end: newPos });
+      }
+      editor.focus();
+
+      item.usageCount = (item.usageCount || 0) + 1;
+      await saveSnippetsToServer(snippetsCache);
+    };
+
+    const acDropdown = document.createElement('div');
+    acDropdown.style.cssText =
+      'display:none; position:fixed; z-index:10000; background:var(--jp-layout-color1); color:var(--jp-ui-font-color1); border:1px solid var(--jp-border-color1); border-radius:4px; box-shadow:0 4px 12px rgba(0,0,0,0.28); max-height:190px; overflow-y:auto; min-width:210px; max-width:340px; font-family:var(--jp-ui-font-family); font-size:11.5px;';
+    document.body.appendChild(acDropdown);
+
+    let acMatches: Array<[string, SnippetItem]> = [];
+    let acSelectedIndex = 0;
+    let acRange: { startOffset: number; endOffset: number } | null = null;
+    let isReplacingTrigger = false;
+
+    const hideAutocomplete = () => {
+      acDropdown.style.display = 'none';
+      acMatches = [];
+      acRange = null;
+      acSelectedIndex = 0;
+    };
+
+    const applyAutocompleteSelection = async (idx: number) => {
+      if (!acMatches[idx] || !acRange) {
+        hideAutocomplete();
+        return;
+      }
+      const [chosenName] = acMatches[idx];
+      const rangeToReplace = { ...acRange };
+      hideAutocomplete();
+      isReplacingTrigger = true;
+      try {
+        await insertSnippetToActiveCell(chosenName, rangeToReplace);
+      } finally {
+        isReplacingTrigger = false;
+      }
+    };
+
+    const renderAutocomplete = () => {
+      if (acMatches.length === 0) {
+        hideAutocomplete();
+        return;
+      }
+      acDropdown.innerHTML = '';
+      acMatches.forEach(([name, data], idx) => {
+        const row = document.createElement('div');
+        const isSelected = idx === acSelectedIndex;
+        row.style.cssText = `padding:4px 8px; cursor:pointer; display:flex; justify-content:space-between; align-items:center; gap:8px; background:${
+          isSelected ? 'var(--jp-brand-color1)' : 'transparent'
+        }; color:${isSelected ? '#ffffff' : 'var(--jp-ui-font-color1)'};`;
+
+        const tagLabel = data.category ? `[${data.category}]` : '';
+        row.innerHTML = `
+          <span style="font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${name}</span>
+          <span style="font-size:10px; opacity:0.8; flex-shrink:0;">${tagLabel}</span>
+        `;
+
+        row.addEventListener('mouseenter', () => {
+          acSelectedIndex = idx;
+          renderAutocomplete();
+        });
+        row.addEventListener('mousedown', (e) => {
+          e.preventDefault();
+          applyAutocompleteSelection(idx);
+        });
+
+        acDropdown.appendChild(row);
+      });
+
+      const activeRow = acDropdown.children[acSelectedIndex] as HTMLElement | undefined;
+      if (activeRow) {
+        activeRow.scrollIntoView({ block: 'nearest' });
+      }
+    };
+
+    const updateAutocompleteForActiveCell = () => {
+      if (isReplacingTrigger) {
+        return;
+      }
+      const activeCell = tracker.currentWidget?.content.activeCell;
+      if (!activeCell || !activeCell.editor) {
+        hideAutocomplete();
+        return;
+      }
+
+      const editor = activeCell.editor;
+      const cursorPos = editor.getCursorPosition();
+      const cursorOffset = editor.getOffsetAt(cursorPos);
+      const fullText = activeCell.model.sharedModel.getSource();
+      const textBeforeCursor = fullText.slice(0, cursorOffset);
+
+      const lastNewline = textBeforeCursor.lastIndexOf('\n');
+      const currentLineBeforeCursor = textBeforeCursor.slice(lastNewline + 1);
+
+      const triggerIdxInLine = currentLineBeforeCursor.lastIndexOf('@snip');
+      if (triggerIdxInLine === -1) {
+        hideAutocomplete();
+        return;
+      }
+
+      if (triggerIdxInLine > 0 && !/\s/.test(currentLineBeforeCursor[triggerIdxInLine - 1])) {
+        hideAutocomplete();
+        return;
+      }
+
+      const afterTrigger = currentLineBeforeCursor.slice(triggerIdxInLine + 5);
+      if (afterTrigger.length > 0 && !afterTrigger.startsWith(' ')) {
+        hideAutocomplete();
+        return;
+      }
+
+      const query = afterTrigger.trim().toLowerCase();
+      const startOffset = lastNewline + 1 + triggerIdxInLine;
+
+      const matches = Object.entries(snippetsCache)
+        .filter(
+          ([k, v]) =>
+            k.toLowerCase().includes(query) ||
+            (v.category || '').toLowerCase().includes(query)
+        )
+        .sort((a, b) => {
+          const aStarts = a[0].toLowerCase().startsWith(query) ? 1 : 0;
+          const bStarts = b[0].toLowerCase().startsWith(query) ? 1 : 0;
+          if (aStarts !== bStarts) {
+            return bStarts - aStarts;
+          }
+          return a[0].localeCompare(b[0]);
+        });
+
+      if (matches.length === 0) {
+        hideAutocomplete();
+        return;
+      }
+
+      acMatches = matches;
+      acSelectedIndex = 0;
+      acRange = { startOffset, endOffset: cursorOffset };
+
+      const coords = editor.getCoordinateForPosition(cursorPos);
+      if (coords) {
+        acDropdown.style.left = `${Math.min(coords.left, window.innerWidth - 260)}px`;
+        acDropdown.style.top = `${Math.min(coords.bottom + 4, window.innerHeight - 200)}px`;
+      } else {
+        const rect = activeCell.node.getBoundingClientRect();
+        acDropdown.style.left = `${rect.left + 24}px`;
+        acDropdown.style.top = `${rect.top + 28}px`;
+      }
+
+      acDropdown.style.display = 'block';
+      renderAutocomplete();
+    };
+
+    document.addEventListener(
+      'keydown',
+      (e: KeyboardEvent) => {
+        if (acDropdown.style.display === 'none' || acMatches.length === 0) {
+          return;
+        }
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          e.stopPropagation();
+          acSelectedIndex = (acSelectedIndex + 1) % acMatches.length;
+          renderAutocomplete();
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          e.stopPropagation();
+          acSelectedIndex = (acSelectedIndex - 1 + acMatches.length) % acMatches.length;
+          renderAutocomplete();
+        } else if (e.key === 'Enter' || e.key === 'Tab') {
+          e.preventDefault();
+          e.stopPropagation();
+          applyAutocompleteSelection(acSelectedIndex);
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          hideAutocomplete();
+        }
+      },
+      true
+    );
+
+    document.addEventListener('mousedown', (e: MouseEvent) => {
+      if (acDropdown.style.display !== 'none' && !acDropdown.contains(e.target as Node)) {
+        hideAutocomplete();
+      }
+    });
+
+    const attachedModels = new WeakSet<any>();
+    const attachCellListener = (panel: any) => {
+      if (!panel || !panel.content) {
+        return;
+      }
+      const bindCell = (cell: any) => {
+        if (!cell || !cell.model || !cell.model.sharedModel) {
+          return;
+        }
+        const sharedModel = cell.model.sharedModel;
+        if (attachedModels.has(sharedModel)) {
+          return;
+        }
+        attachedModels.add(sharedModel);
+
+        sharedModel.changed.connect((_: any, args: any) => {
+          if (isReplacingTrigger || !args || !args.sourceChange) {
+            return;
+          }
+          setTimeout(() => updateAutocompleteForActiveCell(), 0);
+        });
+      };
+
+      panel.content.widgets.forEach(bindCell);
+      panel.content.activeCellChanged.connect((_: any, cell: any) => {
+        hideAutocomplete();
+        bindCell(cell);
+      });
+    };
+
+    tracker.widgetAdded.connect((_: any, panel: any) => attachCellListener(panel));
+    if (tracker.currentWidget) {
+      attachCellListener(tracker.currentWidget);
+    }
+
+    const getSelectedCellText = (): string => {
+      const editor = tracker.currentWidget?.content.activeCell?.editor;
+      if (!editor) {
+        return '';
+      }
+      const selection = editor.getSelection();
+      const startOffset = editor.getOffsetAt(selection.start);
+      const endOffset = editor.getOffsetAt(selection.end);
+      if (startOffset === endOffset) {
+        return '';
+      }
+      const min = Math.min(startOffset, endOffset);
+      const max = Math.max(startOffset, endOffset);
+      return editor.model.sharedModel.getSource().slice(min, max);
+    };
+
+    const refreshCategoryOptions = () => {
+      const cats = Array.from(
+        new Set(
+          Object.values(snippetsCache)
+            .map((v) => (v.category || '').trim())
+            .filter((c) => c.length > 0)
+        )
+      ).sort();
+
+      catDatalist.innerHTML = '';
+      cats.forEach((c) => {
+        const opt = document.createElement('option');
+        opt.value = c;
+        catDatalist.appendChild(opt);
+      });
+
+      const prevSelected = filterCatSelect.value || selectedCategory;
+      filterCatSelect.innerHTML = '<option value="ALL">All</option>';
+      cats.forEach((c) => {
+        const opt = document.createElement('option');
+        opt.value = c;
+        opt.textContent = c;
+        filterCatSelect.appendChild(opt);
+      });
+      filterCatSelect.value = cats.includes(prevSelected) ? prevSelected : 'ALL';
+      selectedCategory = filterCatSelect.value;
+    };
+
+    const reorderAndMoveSnippet = async (
+      sourceName: string,
+      targetName: string | null,
+      targetFolder: string | null
+    ) => {
+      if (!snippetsCache[sourceName]) {
+        return;
+      }
+      if (targetName && sourceName === targetName) {
+        return;
+      }
+
+      if (targetFolder !== null) {
+        snippetsCache[sourceName].category = targetFolder;
+      } else if (targetName && snippetsCache[targetName]) {
+        snippetsCache[sourceName].category = snippetsCache[targetName].category || '';
+      }
+
+      const orderedKeys = Object.keys(snippetsCache).sort(
+        (a, b) => (snippetsCache[a].order ?? 0) - (snippetsCache[b].order ?? 0)
+      );
+      const withoutSource = orderedKeys.filter((k) => k !== sourceName);
+
+      if (targetName && withoutSource.includes(targetName)) {
+        const targetIdx = withoutSource.indexOf(targetName);
+        withoutSource.splice(targetIdx, 0, sourceName);
+      } else {
+        withoutSource.push(sourceName);
+      }
+
+      withoutSource.forEach((k, idx) => {
+        snippetsCache[k].order = idx;
+      });
+
+      sortMode = 'custom';
+      sortSelect.value = 'custom';
+      await saveSnippetsToServer(snippetsCache);
+      renderList(searchInput.value.toLowerCase());
+    };
+
+    const hoverActBtnStyle =
+      'cursor:pointer; padding:0 4px; font-size:10px; border:1px solid var(--jp-border-color1); background:var(--jp-layout-color1); color:var(--jp-ui-font-color1); border-radius:2px;';
+
+    const createSnippetRowElement = (name: string, itemData: SnippetItem, indented: boolean) => {
+      const item = document.createElement('div');
+      item.draggable = true;
+      item.style.cssText = `padding:2px 4px; margin-bottom:1px; border-radius:3px; transition:background 0.12s; ${
+        indented ? 'margin-left:14px; border-left:1px solid var(--jp-border-color2); padding-left:6px;' : ''
+      }`;
+
+      const row = document.createElement('div');
+      row.style.cssText =
+        'display:flex; justify-content:space-between; align-items:center; gap:4px; min-height:20px;';
+
+      const leftWrap = document.createElement('div');
+      leftWrap.style.cssText =
+        'display:flex; align-items:center; gap:4px; flex:1; min-width:0;';
+
+      const pinBtn = document.createElement('span');
+      pinBtn.textContent = itemData.pinned ? '★' : '☆';
+      pinBtn.title = itemData.pinned ? 'Unpin' : 'Pin ke atas';
+      pinBtn.style.cssText = `cursor:pointer; font-size:11px; flex-shrink:0; opacity:${
+        itemData.pinned ? '1' : '0.45'
+      }; color:${itemData.pinned ? '#f59e0b' : 'var(--jp-ui-font-color2)'};`;
+      pinBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        snippetsCache[name].pinned = !snippetsCache[name].pinned;
+        await saveSnippetsToServer(snippetsCache);
+        renderList(searchInput.value.toLowerCase());
+      });
+
+      const titleEl = document.createElement('span');
+      titleEl.textContent = name;
+      titleEl.title = itemData.code;
+      titleEl.style.cssText =
+        'font-size:11.5px; line-height:1.35; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; cursor:pointer; color:var(--jp-ui-font-color1);';
+
+      titleEl.addEventListener('click', () => {
+        insertSnippetToActiveCell(name);
+      });
+
+      leftWrap.appendChild(pinBtn);
+      leftWrap.appendChild(titleEl);
+
+      const actionsEl = document.createElement('div');
+      actionsEl.style.cssText = 'display:none; gap:2px; flex-shrink:0;';
+      actionsEl.innerHTML = `
+        <button class="copy-btn" title="Copy" style="${hoverActBtnStyle}">Cp</button>
+        <button class="share-btn" title="Share link satu baris" style="${hoverActBtnStyle}">Sh</button>
+        <button class="edit-btn" title="Edit" style="${hoverActBtnStyle}">Edit</button>
+        <button class="del-btn" title="Hapus" style="${hoverActBtnStyle} color:#d32f2f;">X</button>
+      `;
+
+      item.addEventListener('mouseenter', () => {
+        item.style.background = 'var(--jp-layout-color2)';
+        titleEl.style.color = 'var(--jp-brand-color1)';
+        actionsEl.style.display = 'flex';
+      });
+      item.addEventListener('mouseleave', () => {
+        item.style.background = 'transparent';
+        titleEl.style.color = 'var(--jp-ui-font-color1)';
+        actionsEl.style.display = 'none';
+      });
+
+      item.addEventListener('dragstart', (e) => {
+        draggedSnippetName = name;
+        item.style.opacity = '0.45';
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = 'move';
+          e.dataTransfer.setData('text/plain', name);
+        }
+      });
+      item.addEventListener('dragend', () => {
+        draggedSnippetName = null;
+        item.style.opacity = '1';
+        item.style.borderTop = '';
+      });
+      item.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        if (draggedSnippetName && draggedSnippetName !== name) {
+          item.style.borderTop = '2px solid var(--jp-brand-color1)';
+        }
+      });
+      item.addEventListener('dragleave', () => {
+        item.style.borderTop = '';
+      });
+      item.addEventListener('drop', async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        item.style.borderTop = '';
+        if (draggedSnippetName && draggedSnippetName !== name) {
+          await reorderAndMoveSnippet(draggedSnippetName, name, null);
+        }
+      });
+
+      row.appendChild(leftWrap);
+      row.appendChild(actionsEl);
+      item.appendChild(row);
+
+      actionsEl.querySelector('.copy-btn')?.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const ok = await copyTextSafe(itemData.code);
+        if (ok) {
+          const btn = actionsEl.querySelector('.copy-btn') as HTMLButtonElement;
+          const orig = btn.textContent;
+          btn.textContent = '✓';
+          setTimeout(() => {
+            btn.textContent = orig;
+          }, 800);
+        }
+      });
+
+      actionsEl.querySelector('.share-btn')?.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const token = encodeShareToken({ [name]: itemData });
+        const ok = await copyTextSafe(token);
+        if (ok) {
+          const btn = actionsEl.querySelector('.share-btn') as HTMLButtonElement;
+          const orig = btn.textContent;
+          btn.textContent = '✓';
+          setTimeout(() => {
+            btn.textContent = orig;
+          }, 900);
+        }
+      });
+
+      actionsEl.querySelector('.edit-btn')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openFormModal('edit', name, itemData);
+      });
+
+      actionsEl.querySelector('.del-btn')?.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const confirmed = window.confirm(`Yakin ingin menghapus snippet "${name}"?`);
+        if (!confirmed) {
+          return;
+        }
+        const updated = { ...snippetsCache };
+        delete updated[name];
+        await saveSnippetsToServer(updated);
+        renderList(searchInput.value.toLowerCase());
+      });
+
+      return item;
+    };
+
+    const renderList = (filter = '') => {
+      refreshCategoryOptions();
+      const listEl = widget.node.querySelector('#snip-list') as HTMLElement;
+      listEl.innerHTML = '';
+
+      const filteredEntries = Object.entries(snippetsCache)
+        .filter(([k, v]) => {
+          const matchCat =
+            selectedCategory === 'ALL' || (v.category || '').trim() === selectedCategory;
+          const matchText =
+            k.toLowerCase().includes(filter) ||
+            v.code.toLowerCase().includes(filter) ||
+            (v.category || '').toLowerCase().includes(filter);
+          return matchCat && matchText;
+        })
+        .sort((a, b) => {
+          const pinA = a[1].pinned ? 1 : 0;
+          const pinB = b[1].pinned ? 1 : 0;
+          if (pinA !== pinB) {
+            return pinB - pinA;
+          }
+          if (sortMode === 'az') {
+            return a[0].localeCompare(b[0]);
+          }
+          if (sortMode === 'created') {
+            return (b[1].createdAt ?? 0) - (a[1].createdAt ?? 0);
+          }
+          return (a[1].order ?? 0) - (b[1].order ?? 0);
+        });
+
+      const uncategorized: Array<[string, SnippetItem]> = [];
+      const folders: Record<string, Array<[string, SnippetItem]>> = {};
+
+      filteredEntries.forEach(([name, data]) => {
+        const tag = (data.category || '').trim();
+        if (!tag) {
+          uncategorized.push([name, data]);
+        } else {
+          if (!folders[tag]) {
+            folders[tag] = [];
+          }
+          folders[tag].push([name, data]);
+        }
+      });
+
+      const sortedFolderNames = Object.keys(folders).sort((a, b) => a.localeCompare(b));
+
+      sortedFolderNames.forEach((folderName) => {
+        const folderItems = folders[folderName];
+        const isCollapsed = Boolean(collapsedFolders[folderName]) && filter.length === 0;
+
+        const folderHeader = document.createElement('div');
+        folderHeader.style.cssText =
+          'display:flex; align-items:center; justify-content:space-between; padding:3px 4px; margin-top:3px; margin-bottom:1px; border-radius:3px; cursor:pointer; user-select:none; font-size:11.5px; font-weight:600; color:var(--jp-ui-font-color1);';
+
+        const arrow = isCollapsed ? '▸' : '▾';
+        folderHeader.innerHTML = `
+          <span>${arrow} 📁 ${folderName}</span>
+          <div style="display:flex; align-items:center; gap:4px;">
+            <button class="folder-share-btn" title="Share seluruh folder ${folderName}" style="display:none; ${hoverActBtnStyle}">Sh</button>
+            <span style="font-size:10px; opacity:0.65;">${folderItems.length}</span>
+          </div>
+        `;
+
+        const folderShareBtn = folderHeader.querySelector('.folder-share-btn') as HTMLButtonElement;
+        folderShareBtn.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          const folderPayload: Record<string, SnippetItem> = {};
+          folderItems.forEach(([n, d]) => {
+            folderPayload[n] = d;
+          });
+          const token = encodeShareToken(folderPayload);
+          const ok = await copyTextSafe(token);
+          if (ok) {
+            folderShareBtn.textContent = '✓';
+            setTimeout(() => {
+              folderShareBtn.textContent = 'Sh';
+            }, 900);
+          }
+        });
+
+        folderHeader.addEventListener('mouseenter', () => {
+          folderHeader.style.background = 'var(--jp-layout-color2)';
+          folderShareBtn.style.display = 'inline-block';
+        });
+        folderHeader.addEventListener('mouseleave', () => {
+          folderHeader.style.background = 'transparent';
+          folderShareBtn.style.display = 'none';
+        });
+
+        folderHeader.addEventListener('click', () => {
+          collapsedFolders[folderName] = !isCollapsed;
+          renderList(searchInput.value.toLowerCase());
+        });
+
+        folderHeader.addEventListener('dragover', (e) => {
+          e.preventDefault();
+          if (draggedSnippetName) {
+            folderHeader.style.outline = '1px dashed var(--jp-brand-color1)';
+          }
+        });
+        folderHeader.addEventListener('dragleave', () => {
+          folderHeader.style.outline = '';
+        });
+        folderHeader.addEventListener('drop', async (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          folderHeader.style.outline = '';
+          if (draggedSnippetName) {
+            await reorderAndMoveSnippet(draggedSnippetName, null, folderName);
+          }
+        });
+
+        listEl.appendChild(folderHeader);
+
+        if (!isCollapsed) {
+          folderItems.forEach(([name, data]) => {
+            listEl.appendChild(createSnippetRowElement(name, data, true));
+          });
+        }
+      });
+
+      const rootWrap = document.createElement('div');
+      rootWrap.style.cssText = 'min-height:14px; padding-top:2px;';
+      rootWrap.addEventListener('dragover', (e) => {
+        e.preventDefault();
+      });
+      rootWrap.addEventListener('drop', async (e) => {
+        e.preventDefault();
+        if (draggedSnippetName) {
+          await reorderAndMoveSnippet(draggedSnippetName, null, '');
+        }
+      });
+
+      uncategorized.forEach(([name, data]) => {
+        rootWrap.appendChild(createSnippetRowElement(name, data, false));
+      });
+
+      listEl.appendChild(rootWrap);
+    };
+
+    const commandId = 'jupyterlab_snippets_zz:save-selection';
+    app.commands.addCommand(commandId, {
+      label: 'Save Selection as Snippet',
+      icon: saveIcon,
+      isEnabled: () => getSelectedCellText().trim().length > 0,
+      execute: () => {
+        const selectedText = getSelectedCellText();
+        if (!selectedText.trim()) {
+          return;
+        }
+        openFormModal('add');
+        codeInput.value = selectedText;
+        nameInput.focus();
+      }
+    });
+
+    app.contextMenu.addItem({
+      command: commandId,
+      selector: '.jp-Notebook .jp-Cell .jp-Editor',
+      rank: 10
+    });
+
+    saveBtn.addEventListener('click', async () => {
+      const newName = nameInput.value.trim();
+      const newCat = catInput.value.trim();
+      const newCode = codeInput.value;
+      if (newName && newCode.trim()) {
+        saveBtn.disabled = true;
+        try {
+          await loadSnippetsFromServer();
+          const updated = { ...snippetsCache };
+          const existingMeta =
+            editingOriginalName && updated[editingOriginalName]
+              ? updated[editingOriginalName]
+              : updated[newName];
+          const maxOrder = Object.values(updated).reduce(
+            (acc, item) => Math.max(acc, item.order ?? 0),
+            -1
+          );
+          if (editingOriginalName && editingOriginalName !== newName) {
+            delete updated[editingOriginalName];
+          }
+          updated[newName] = {
+            code: newCode,
+            category: newCat,
+            pinned: existingMeta ? Boolean(existingMeta.pinned) : false,
+            usageCount: existingMeta ? existingMeta.usageCount || 0 : 0,
+            order:
+              existingMeta && typeof existingMeta.order === 'number'
+                ? existingMeta.order
+                : maxOrder + 1,
+            createdAt:
+              existingMeta && typeof existingMeta.createdAt === 'number'
+                ? existingMeta.createdAt
+                : Date.now()
+          };
+          await saveSnippetsToServer(updated);
+          closeFormModal();
+          renderList(searchInput.value.toLowerCase());
+        } finally {
+          saveBtn.disabled = false;
+        }
+      }
+    });
+
+    syncBtn.addEventListener('click', async () => {
+      await loadSnippetsFromServer();
+      renderList(searchInput.value.toLowerCase());
+    });
+
+    filterCatSelect.addEventListener('change', () => {
+      selectedCategory = filterCatSelect.value;
+      renderList(searchInput.value.toLowerCase());
+    });
+
+    sortSelect.addEventListener('change', () => {
+      sortMode = sortSelect.value as 'custom' | 'az' | 'created';
+      renderList(searchInput.value.toLowerCase());
+    });
+
+    searchInput.addEventListener('input', (e) => {
+      renderList((e.target as HTMLInputElement).value.toLowerCase());
+    });
+
+    loadSnippetsFromServer().then(() => {
+      renderList();
+    });
+
+    app.shell.add(widget, 'left', { rank: 600 });
+    if (restorer) {
+      restorer.restore(widget, {
+        name: () => 'jupyterlab-snippets-zz'
+      });
+    }
+  }
+};
+
+export default plugin;

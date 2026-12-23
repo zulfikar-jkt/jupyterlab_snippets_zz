@@ -1,0 +1,14 @@
+# Sensitive credentials & tokens (NEVER commit)
+api_tokennya.txt
+PyPI-Recovery-Codes-*.txt
+*.token
+.env
+
+# Old wheel builds
+jupyterlab_snippets_zz-1.0.0-py3-none-any.whl
+
+# Python / OS artifacts
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db
