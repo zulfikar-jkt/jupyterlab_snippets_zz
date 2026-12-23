@@ -4,6 +4,10 @@ PyPI-Recovery-Codes-*.txt
 *.token
 .env
 
+# Process & helper scripts/files
+*.py
+*.txt
+
 # Old wheel builds
 jupyterlab_snippets_zz-1.0.0-py3-none-any.whl
 
