@@ -1,6 +1,7 @@
 # jupyterlab-snippets-zz
 
 [![PyPI version](https://img.shields.io/pypi/v/jupyterlab-snippets-zz.svg)](https://pypi.org/project/jupyterlab-snippets-zz/)
+[![Python](https://img.shields.io/pypi/pyversions/jupyterlab-snippets-zz.svg)](https://pypi.org/project/jupyterlab-snippets-zz/)
 
 A lightweight, clean, and server-synced Code Snippets manager extension for **JupyterLab 4.x**. Store, organize, share, and insert reusable SQL, Hive, PySpark, or Python code blocks directly inside your notebook cells.
 
