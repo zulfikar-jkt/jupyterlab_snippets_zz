@@ -8,7 +8,8 @@ PyPI-Recovery-Codes-*.txt
 *.py
 *.txt
 
-# Old wheel builds
+# Old / raw wheel builds
+jupyterlab_snippets-0.1.0-py3-none-any.whl
 jupyterlab_snippets_zz-1.0.0-py3-none-any.whl
 
 # Python / OS artifacts
